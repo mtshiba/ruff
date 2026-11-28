@@ -2095,17 +2095,17 @@ impl PendingReachability {
         }
     }
 
-    fn materialize_reachability<'a>(
+    fn materialize_reachability(
         &self,
-        pending: &'a mut PendingPlaceState,
+        pending: &mut PendingPlaceState,
         target: PendingReachabilityId,
         reachability_constraints: &mut ReachabilityConstraintsBuilder,
-    ) -> &'a mut PlaceState {
-        let state = Rc::make_mut(&mut pending.state);
+    ) {
         if pending.reachability == target {
-            return state;
+            return;
         }
 
+        let state = Rc::make_mut(&mut pending.state);
         let previous = pending.reachability;
         pending.reachability = target;
         let target_event = &self.constraints[target];
@@ -2115,7 +2115,7 @@ impl PendingReachability {
             self.constraints[previous].scope_reachability,
             target_event.scope_reachability,
         ) {
-            return state;
+            return;
         }
 
         let mut unapplied = SmallVec::<[ScopedReachabilityConstraintId; 4]>::new();
@@ -2134,7 +2134,6 @@ impl PendingReachability {
         for constraint in unapplied.into_iter().rev() {
             state.record_reachability_constraint(reachability_constraints, constraint);
         }
-        state
     }
 
     /// Returns the materialized place state for immutable access.
@@ -3629,12 +3628,14 @@ impl<'db> UseDefMapBuilder<'db> {
         // If the snapshot we are restoring is missing some places we've recorded since, we need
         // to fill them in so the place IDs continue to line up. Since they don't exist in the
         // snapshot, the correct state to fill them in with is "undefined".
-        let undefined = PendingPlaceState::new(
-            PlaceState::undefined(self.reachability),
-            self.pending_reachability.current,
-        );
-        self.symbol_states.resize(num_symbols, undefined.clone());
-        self.member_states.resize(num_members, undefined);
+        if self.symbol_states.len() != num_symbols || self.member_states.len() != num_members {
+            let undefined = PendingPlaceState::new(
+                PlaceState::undefined(self.reachability),
+                self.pending_reachability.current,
+            );
+            self.symbol_states.resize(num_symbols, undefined.clone());
+            self.member_states.resize(num_members, undefined);
+        }
         previous
     }
 
