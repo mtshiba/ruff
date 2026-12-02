@@ -231,6 +231,13 @@ warning[mismatched-newtype-name]: The name passed to `NewType` must match the va
   |
 5 | UserId = NewType("Id", int)
   |                  ^^^^ Expected "UserId", got "Id"
+help: Use `"UserId"` as the name
+  |
+4 | # snapshot: mismatched-newtype-name
+  - UserId = NewType("Id", int)
+5 + UserId = NewType("UserId", int)
+6 | reveal_type(UserId)  # revealed: <NewType pseudo-class 'Id'>
+  |
 ```
 
 ```py
@@ -246,6 +253,13 @@ warning[mismatched-newtype-name]: The name passed to `NewType` must match the va
    |
 10 | UsesExistingId = NewType("Id", "Id")
    |                          ^^^^ Expected "UsesExistingId", got "Id"
+help: Use `"UsesExistingId"` as the name
+   |
+9  | # snapshot: mismatched-newtype-name
+   - UsesExistingId = NewType("Id", "Id")
+10 + UsesExistingId = NewType("UsesExistingId", "Id")
+11 | UsesExistingId(1)
+   |
 ```
 
 ## The base must be a class type or another newtype
@@ -807,6 +821,90 @@ NT = NewType("NT", C)
 
 x = NT(C())
 reveal_type(x.copy())  # revealed: NT
+```
+
+## Assignability to protocols
+
+A `NewType` satisfies the protocols that its base type satisfies:
+
+```py
+from typing import NewType, SupportsFloat, SupportsIndex
+
+UserId = NewType("UserId", int)
+
+def _(user_id: UserId):
+    index: SupportsIndex = user_id  # ok
+```
+
+A `NewType` of `float` has the base type `int | float`, so it only satisfies a protocol that both
+`int` and `float` satisfy. `float` has no `__index__` method:
+
+```py
+Ratio = NewType("Ratio", float)
+
+def _(ratio: Ratio):
+    as_float: SupportsFloat = ratio  # ok
+    as_index: SupportsIndex = ratio  # error: [invalid-assignment]
+```
+
+When a method of the base type returns `Self`, the method seen through the protocol returns the
+`NewType`, not the base type:
+
+```py
+from typing import Protocol, TypeVar
+from typing_extensions import Self
+
+T_co = TypeVar("T_co", covariant=True)
+
+class SupportsCopy(Protocol[T_co]):
+    def copy(self) -> T_co: ...
+
+class Document:
+    def copy(self) -> Self:
+        return self
+
+Draft = NewType("Draft", Document)
+
+def copy(value: SupportsCopy[T_co]) -> T_co:
+    return value.copy()
+
+def _(draft: Draft):
+    reveal_type(copy(draft))  # revealed: Draft
+    copyable: SupportsCopy[Draft] = draft  # ok
+```
+
+A method that names the base type in its return annotation still returns the base type:
+
+```py
+class SupportsNeg(Protocol[T_co]):
+    def __neg__(self) -> T_co: ...
+
+def negate(value: SupportsNeg[T_co]) -> T_co:
+    return -value
+
+def _(user_id: UserId):
+    reveal_type(negate(user_id))  # revealed: int
+```
+
+The same applies to context managers from the standard library, whose `__enter__` method usually
+returns `Self`:
+
+```py
+from contextlib import AbstractContextManager, ExitStack
+
+class Connection:
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None: ...
+
+Primary = NewType("Primary", Connection)
+
+def _(primary: Primary):
+    with ExitStack() as stack:
+        reveal_type(stack.enter_context(primary))  # revealed: Primary
+
+    manager: AbstractContextManager[Primary] = primary  # ok
 ```
 
 ## TypeVar solving for `NewType`s in combination with generic `Protocol`s
