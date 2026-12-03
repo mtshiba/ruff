@@ -131,10 +131,7 @@ impl<'a> Importer<'a> {
     /// might be an alias, or the corresponding module might already be
     /// imported in a qualified way.
     pub fn import(&self, request: ImportRequest<'_>, members: &MembersInScope) -> ImportAction {
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         let request = request.avoid_conflicts(self.db, importing_file, members);
         let mut symbol_text: Box<str> = request.member.unwrap_or(request.module).into();
         let Some(response) = self.find(importing_file, &request, members.at) else {
@@ -327,10 +324,7 @@ impl<'a> Importer<'a> {
         at: TextSize,
     ) -> Option<ImportAction> {
         let index = semantic_index(self.db, self.file);
-        let importing_file = ImportingFile::File(
-            self.file.file(self.db),
-            self.file.resolver_environment(self.db),
-        );
+        let importing_file = self.file.as_importing_file(self.db);
         for request in [
             request,
             ImportRequest {
@@ -362,7 +356,7 @@ impl<'a> Importer<'a> {
                 // Ignore the implicit initial unbound state, but retain deletions so a deleted
                 // import cannot be reused.
                 let mut bindings = index
-                    .use_def_map(scope)
+                    .use_def_map(self.db, scope)
                     .end_of_scope_symbol_bindings(symbol_id)
                     .map(|binding| binding.binding)
                     .filter(|binding| !matches!(binding, DefinitionState::Undefined));
