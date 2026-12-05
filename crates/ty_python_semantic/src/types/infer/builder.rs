@@ -105,7 +105,7 @@ use crate::types::generics::{
     GenericContext, Specialization, SpecializationBuilder, bind_typevar, typing_self,
 };
 use crate::types::infer::builder::binary_expressions::{
-    BinaryInferenceState, has_in_place_operator,
+    BinaryInferenceState, LiteralResultBound, has_in_place_operator,
 };
 use crate::types::infer::builder::expression_map::ExpressionMap;
 use crate::types::infer::builder::named_tuple::NamedTupleKind;
@@ -1380,7 +1380,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             }
         }
 
-        // Infer deferred types for all definitions.
+        self.finish_scope_inference();
+    }
+
+    /// Infer deferred definitions and check the completed scope.
+    ///
+    /// Inferring a type alias can recursively enter another scope. Keep the stack space
+    /// for these checks out of each enclosing scope while we infer its body.
+    #[inline(never)]
+    fn finish_scope_inference(&mut self) {
         let deferred_definitions: Vec<_> = std::mem::take(&mut self.deferred).into_iter().collect();
         for definition in &deferred_definitions {
             if let DefinitionKind::Function(function) = definition.kind(self.db()) {
@@ -2857,7 +2865,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             union.add_in_place(narrowed_ty);
         }
 
-        self.bindings.insert(definition, union.build());
+        let ty = union.build().propagate_widened_inference(db, env);
+        self.bindings.insert(definition, ty);
     }
 
     fn infer_nested_bindings_definition(
@@ -2927,7 +2936,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
         let ty = union.build();
         let ty = match nested_bindings_kind.execution {
-            NestedBindingExecution::Lazy => ty,
+            NestedBindingExecution::Lazy => ty.propagate_widened_inference(db, env),
             NestedBindingExecution::Eager => ty.promote(db, env),
         };
         self.bindings.insert(definition, ty);
@@ -3400,7 +3409,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 let frozen_dataclass_dispatch = object_ty
                     .nominal_class(db, env)
-                    .and_then(|class| class.static_class_literal(db))
+                    .and_then(|class| class.static_class_literal_and_specialization(db))
                     .and_then(|(class, specialization)| {
                         class.inherited_frozen_dataclass_dispatch(
                             db,
@@ -5361,28 +5370,31 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let value_ty = infer_value_ty.infer_loud(self, TypeContext::default());
 
                 let mut operation_failed = false;
-                let Ok(result_ty) = state.try_map_union(db, env, union, |elem_type, state| {
-                    let result_ty = match self.infer_augmented_op(
-                        assignment,
-                        elem_type,
-                        value_expr,
-                        &mut |builder, tcx| {
-                            if tcx == TypeContext::default() {
-                                value_ty
-                            } else {
-                                infer_value_ty.infer_silent(builder, tcx)
+                let bound = LiteralResultBound::new(db, op, union, value_ty)
+                    .filter(|bound| !has_in_place_operator(db, env.program(db), bound.class, op));
+                let Ok(result_ty) =
+                    state.try_map_union(db, env, union, bound, |elem_type, state| {
+                        let result_ty = match self.infer_augmented_op(
+                            assignment,
+                            elem_type,
+                            value_expr,
+                            &mut |builder, tcx| {
+                                if tcx == TypeContext::default() {
+                                    value_ty
+                                } else {
+                                    infer_value_ty.infer_silent(builder, tcx)
+                                }
+                            },
+                            state,
+                        ) {
+                            Ok(ty) => ty,
+                            Err(recovery_ty) => {
+                                operation_failed = true;
+                                recovery_ty
                             }
-                        },
-                        state,
-                    ) {
-                        Ok(ty) => ty,
-                        Err(recovery_ty) => {
-                            operation_failed = true;
-                            recovery_ty
-                        }
-                    };
-                    Ok::<_, Infallible>(result_ty)
-                });
+                        };
+                        Ok::<_, Infallible>(result_ty)
+                    });
 
                 if operation_failed {
                     Err(result_ty)
@@ -7316,29 +7328,39 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ty
             }
 
-            _ => {
-                // The expression is uncached, infer it independently and cache the inference results.
-                let mut speculative_builder = self.speculate();
-                let ty = speculative_builder.infer_expression_uncached(expression, tcx);
-                let inference = speculative_builder.into_expression_cache_entry();
-
-                let cached = if inference.is_single_expression(expression_key, ty) {
-                    self.store_expression_type(expression, ty);
-                    ExpressionCacheEntry::Small(ty)
-                } else {
-                    self.extend_expression_cache_entry(&inference);
-                    ExpressionCacheEntry::Full(Rc::new(inference))
-                };
-
-                if let Some(expression_cache) = &self.expression_cache {
-                    expression_cache
-                        .borrow_mut()
-                        .insert(expression_key, tcx, cached);
-                }
-
-                ty
-            }
+            _ => self.infer_and_cache_expression(expression, tcx),
         }
+    }
+
+    // Keep the speculative builder off the stack when the expression cache is disabled.
+    #[inline(never)]
+    fn infer_and_cache_expression(
+        &mut self,
+        expression: &ast::Expr,
+        tcx: TypeContext<'db>,
+    ) -> Type<'db> {
+        let expression_key = expression.into();
+
+        // Infer the expression independently so we can cache its inference results.
+        let mut speculative_builder = self.speculate();
+        let ty = speculative_builder.infer_expression_uncached(expression, tcx);
+        let inference = speculative_builder.into_expression_cache_entry();
+
+        let cached = if inference.is_single_expression(expression_key, ty) {
+            self.store_expression_type(expression, ty);
+            ExpressionCacheEntry::Small(ty)
+        } else {
+            self.extend_expression_cache_entry(&inference);
+            ExpressionCacheEntry::Full(Rc::new(inference))
+        };
+
+        if let Some(expression_cache) = &self.expression_cache {
+            expression_cache
+                .borrow_mut()
+                .insert(expression_key, tcx, cached);
+        }
+
+        ty
     }
 
     fn infer_expression_uncached(
@@ -7908,6 +7930,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         KnownClass::EllipsisType.to_instance(db, self.program_environment())
     }
 
+    // Keep the speculative builder for union members off the stack for other expressions.
+    #[inline(never)]
     fn infer_tuple_expression(
         &mut self,
         tuple: &ast::ExprTuple,
@@ -8592,13 +8616,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
                 let path_bounds =
                     identity_instance.assignable_solutions_with_inferable(db, env, tcx, inferable);
+                let preliminary_solver = CandidateSolutions::preliminary_solver(db, env);
                 let solutions = path_bounds.solve_with(|variance, path_bound| {
                     let identity = path_bound.bound_typevar.identity(db);
                     elt_tcx_variance
                         .entry(identity)
                         .and_modify(|current| *current = current.join(variance))
                         .or_insert(variance);
-                    CandidateSolutions::preliminary_solve(db, env, &constraints, path_bound)
+                    preliminary_solver(path_bound)
                 });
 
                 match solutions {
@@ -11888,7 +11913,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
                     let bound_on_instance = match value_type {
                         Type::ClassLiteral(class) => {
-                            !class.instance_member(db, env, None, attr).is_undefined()
+                            !class.instance_member(db, env, attr).is_undefined()
                         }
                         Type::SubclassOf(subclass_of @ SubclassOfType { .. }) => {
                             match subclass_of.subclass_of() {
@@ -12962,6 +12987,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let context = context.finish();
 
         FunctionDecoratorInference {
+            is_cycle_head: false,
             legacy_aliases: legacy_aliases.into_iter().collect(),
             deferred_name_loads: FrozenSet::from(deferred_name_loads),
             expression_types: expressions.freeze(),
