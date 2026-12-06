@@ -686,6 +686,24 @@ def unmatched(code: Code, text: str) -> str | None:
     benchmark_micro_case(criterion, "ty_micro[str_enum_exclusions]", &code);
 }
 
+/// Compare an enum with the union of strings inferred for its members' values.
+fn benchmark_str_enum_value_comparison(criterion: &mut Criterion) {
+    let mut code = String::from("from enum import StrEnum\n\nclass Code(StrEnum):\n");
+    for index in 0..256 {
+        writeln!(code, "    M{index} = 'm{index}'").unwrap();
+    }
+    code.push_str(
+        "
+def match_code(code: Code, other: Code) -> Code | None:
+    if code == other.value:
+        return code
+    return None
+",
+    );
+
+    benchmark_micro_case(criterion, "ty_micro[str_enum_value_comparison]", &code);
+}
+
 /// Ensure explicit enum-literal unions are compared as value sets, not member pairs.
 fn benchmark_enum_literal_union_comparison(criterion: &mut Criterion) {
     const NUM_ENUM_MEMBERS: usize = 256;
@@ -1916,6 +1934,30 @@ fn benchmark_dict_literal_union_context(criterion: &mut Criterion) {
     );
 }
 
+/// Measure the cost of validating many subclasses of a wide `TypedDict`.
+fn benchmark_typed_dict_shared_base(criterion: &mut Criterion) {
+    const SUBCLASSES: usize = 200;
+
+    let mut code = String::from("from typing import TypedDict\n\nclass Base(TypedDict):\n");
+    for i in 0..200 {
+        writeln!(code, "    field_{i}: int").unwrap();
+    }
+    for i in 0..SUBCLASSES {
+        writeln!(code, "\nclass Child{i}(Base):\n    extra_{i}: str").unwrap();
+    }
+    benchmark_micro_case(criterion, "ty_micro[typed_dict_shared_base]", &code);
+
+    // Synthesizing `get` also needs the fields in declaration order.
+    for i in 0..SUBCLASSES {
+        writeln!(
+            code,
+            "\ndef read_{i}(row: Child{i}) -> int:\n    return row.get('field_0')"
+        )
+        .unwrap();
+    }
+    benchmark_micro_case(criterion, "ty_micro[typed_dict_shared_base_get]", &code);
+}
+
 fn benchmark_typed_dict_union_assignability(criterion: &mut Criterion) {
     let variants = |name: &str, count| {
         (0..count)
@@ -2054,6 +2096,27 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
     )
     .ok();
     benchmark_micro_case(criterion, "ty_micro[inherited_method_union_256]", &methods);
+
+    let class_methods = methods.replace("def link(self)", "@classmethod\n    def link(cls)");
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[inherited_classmethod_union_256]",
+        &class_methods,
+    );
+
+    // A registry can mix a union of model instances with the model classes themselves.
+    // Each class object has the same metaclass, unrelated to every instance in the union.
+    let mut mixed = String::from("from typing import Union\n");
+    for index in 0..NUM_CLASSES {
+        writeln!(mixed, "class C{index}: ...").ok();
+    }
+    let classes = (0..NUM_CLASSES).map(|index| format!("C{index}")).join(", ");
+    writeln!(
+        mixed,
+        "def collect(value: Union[{classes}]):\n    return [value, {classes}]"
+    )
+    .ok();
+    benchmark_micro_case(criterion, "ty_micro[class_and_instance_union_256]", &mixed);
 
     // Each assignment extends a previously inferred union by one literal. The final union is unused,
     // but rescanning the growing prefix at each assignment would still make construction quadratic.
@@ -3210,6 +3273,14 @@ fn benchmark_typeis_narrowing(criterion: &mut Criterion) {
 /// unnarrowed, already-narrowed, and fixed-reachability bindings because each takes a different
 /// path through reachability and narrowing evaluation.
 fn benchmark_repeated_statement_calls(criterion: &mut Criterion) {
+    // Each conditional call rejoins the path that skipped it. Reading the same selector
+    // again should reuse the projection of earlier joins.
+    let mut code = "def emit(value: int) -> None: ...\ndef run(name: str) -> None:\n".to_string();
+    for i in 0..512 {
+        writeln!(code, "    if name == '{i}': emit({i})").ok();
+    }
+    benchmark_micro_case(criterion, "ty_micro[repeated_guarded_calls]", &code);
+
     let cases = [
         (
             "ty_micro[repeated_statement_calls]",
@@ -3594,6 +3665,7 @@ criterion_group!(
     benchmark_narrowed_str_enum_comparison,
     benchmark_optional_str_enum_comparison,
     benchmark_str_enum_exclusions,
+    benchmark_str_enum_value_comparison,
     benchmark_enum_literal_union_comparison,
     benchmark_repeated_str_enum_comparisons,
     benchmark_cross_str_enum_comparison,
@@ -3622,6 +3694,7 @@ criterion_group!(
     benchmark_vararg_parameter_type_accumulation,
     benchmark_typed_dict_get_large_literal_union,
     benchmark_dict_literal_union_context,
+    benchmark_typed_dict_shared_base,
     benchmark_typed_dict_union_assignability,
     benchmark_very_large_tuple,
     benchmark_nested_tuple_comparison,

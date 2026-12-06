@@ -239,24 +239,6 @@ pub(super) fn walk_nominal_instance_type<'db, V: super::visitor::TypeVisitor<'db
     }
 }
 
-/// Whether the unspecialized MRO rules out `target` as a proper base of `source`.
-///
-/// Specialization changes the arguments of a base, not its class identity. If the
-/// MRO is invalid or incomplete, leave the decision to the full relation.
-fn excludes_ancestor<'db>(
-    db: &'db dyn Db,
-    source: super::StaticClassLiteral<'db>,
-    target: super::StaticClassLiteral<'db>,
-) -> bool {
-    source.try_mro_ancestors(db, None).is_ok_and(|bases| {
-        bases.iter().all(|base| match base {
-            ClassBase::Class(class) => class.class_literal(db) != ClassLiteral::Static(target),
-            ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_) => false,
-            ClassBase::Generic | ClassBase::Protocol | ClassBase::TypedDict(_) => true,
-        })
-    })
-}
-
 impl<'db> NominalInstanceType<'db> {
     fn from_class(db: &'db dyn Db, class: ClassType<'db>, flags: ClassInstanceFlags) -> Self {
         Self(NominalInstanceInner::NonTuple(
@@ -283,6 +265,18 @@ impl<'db> NominalInstanceType<'db> {
         }
     }
 
+    /// The class whose ancestry determines redundancy for an ordinary nominal instance.
+    /// Object and tuples have dedicated relation rules.
+    pub(super) fn class_for_redundancy(
+        self,
+        db: &'db dyn Db,
+    ) -> Option<super::StaticClassLiteral<'db>> {
+        let NominalInstanceInner::NonTuple(class) = self.0 else {
+            return None;
+        };
+        class.class(db).static_class_literal(db)
+    }
+
     /// Can neither instance be redundant with the other in a union, regardless of
     /// their type arguments? Only ordinary instances are decided by class ancestry.
     ///
@@ -292,22 +286,13 @@ impl<'db> NominalInstanceType<'db> {
     /// check: an unknown base does not make an instance redundant in a union.
     /// Object and exact tuples have dedicated rules and are excluded here.
     pub(super) fn has_unrelated_class(self, db: &'db dyn Db, other: Self) -> bool {
-        let (NominalInstanceInner::NonTuple(left), NominalInstanceInner::NonTuple(right)) =
-            (self.0, other.0)
-        else {
-            return false;
-        };
         let (Some(left), Some(right)) = (
-            left.class(db).static_class_literal(db),
-            right.class(db).static_class_literal(db),
+            self.class_for_redundancy(db),
+            other.class_for_redundancy(db),
         ) else {
             return false;
         };
-        if left == right {
-            return false;
-        }
-
-        excludes_ancestor(db, left, right) && excludes_ancestor(db, right, left)
+        left.is_unrelated_to(db, right)
     }
 
     /// Returns the class literal for this instance.
@@ -1448,7 +1433,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                         &ProgramEnvironment::from_program(tuple.program(db)),
                     )
                     && source != target
-                    && excludes_ancestor(db, source, target) =>
+                    && source.excludes_ancestor(db, target) =>
             {
                 self.never()
             }
