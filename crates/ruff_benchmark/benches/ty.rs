@@ -1231,6 +1231,30 @@ fn benchmark_typed_dict_get_many_groups(criterion: &mut Criterion) {
     benchmark_micro_case(criterion, "ty_micro[typed_dict_get_many_groups]", &code);
 }
 
+/// Each variant gives `tag` and `kind` a distinct literal type. Using all those types as
+/// contexts for the default would repeat inference of the inner `get` for each variant.
+fn benchmark_typed_dict_nested_get(criterion: &mut Criterion) {
+    const VARIANTS: usize = 32;
+
+    let mut code = "from typing import Literal, TypedDict, Union\n".to_string();
+    for i in 0..VARIANTS {
+        writeln!(code, "class Node{i}(TypedDict, total=False):").ok();
+        writeln!(
+            code,
+            "    tag: Literal[{i}]\n    kind: Literal[{i}]\n    metadata: dict[str, object]"
+        )
+        .ok();
+    }
+    let variants = (0..VARIANTS)
+        .map(|i| format!("Node{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(code, "Schema = Union[{variants}]").ok();
+    code.push_str("def metadata(child: Schema, parent: Schema):\n");
+    code.push_str("    return child.get('metadata', parent.get('metadata', {}))\n");
+    benchmark_micro_case(criterion, "ty_micro[typed_dict_nested_get]", &code);
+}
+
 /// Regression benchmarks for ty#4269: recursive protocol inference and assignment diagnostics.
 ///
 /// Explicit receiver annotations can repeatedly expand inherited recursive protocol members
@@ -2191,6 +2215,21 @@ fn benchmark_union_construction(criterion: &mut Criterion) {
     .ok();
     benchmark_micro_case(criterion, "ty_micro[class_and_instance_union_256]", &mixed);
 
+    // Each class method returns an instance of its receiver class. To rule out one model
+    // as the expected return type for the whole call, it suffices to check a sibling.
+    let mut factories = String::from(
+        "from typing import Union\nclass Model:\n    @classmethod\n    def parse[M: Model](cls: type[M], data: str) -> M: return cls()\n",
+    );
+    for index in 0..NUM_CLASSES {
+        writeln!(factories, "class C{index}(Model): ...").ok();
+    }
+    writeln!(
+        factories,
+        "Models = Union[{classes}]\ndef parse(cls: type[Models], data: str) -> Models:\n    return cls.parse(data)"
+    )
+    .ok();
+    benchmark_micro_case(criterion, "ty_micro[generic_factory_union_256]", &factories);
+
     // Each assignment extends a previously inferred union by one literal. The final union is unused,
     // but rescanning the growing prefix at each assignment would still make construction quadratic.
     let mut split = String::from("from typing import Literal\nU1 = Literal[0] | Literal[1]\n");
@@ -2575,6 +2614,27 @@ fn benchmark_replacing_class_exclusions(criterion: &mut Criterion) {
     }
     code.push_str("    return x\n");
     benchmark_micro_case(criterion, "ty_micro[replacing_class_exclusions]", &code);
+}
+
+const NUM_INDEPENDENT_GUARD_PAIRS: usize = 9;
+
+/// At least one attribute is missing from each pair on the fallthrough path.
+/// Enumerating which attribute is missing doubles the alternatives at each check.
+fn benchmark_independent_attribute_exclusions(criterion: &mut Criterion) {
+    let mut code = String::from("def dispatch(x: object):\n");
+    for i in 0..NUM_INDEPENDENT_GUARD_PAIRS {
+        writeln!(
+            code,
+            "    if hasattr(x, 'a{i}') and hasattr(x, 'b{i}'): return {i}"
+        )
+        .unwrap();
+    }
+    code.push_str("    return x\n");
+    benchmark_micro_case(
+        criterion,
+        "ty_micro[independent_attribute_exclusions]",
+        &code,
+    );
 }
 
 const NUM_LITERAL_FALLTHROUGH_ARMS: usize = 40;
@@ -3839,6 +3899,7 @@ criterion_group!(
     benchmark_many_protocol_members_mismatch,
     benchmark_typed_dict_copy_with_overrides,
     benchmark_typed_dict_get_many_groups,
+    benchmark_typed_dict_nested_get,
     benchmark_inherited_recursive_protocol,
     benchmark_nested_generic_constructor_arguments,
     benchmark_generic_list_arguments,
@@ -3874,6 +3935,7 @@ criterion_group!(
     benchmark_class_pattern_fallthrough,
     benchmark_generic_class_pattern_fallthrough,
     benchmark_replacing_class_exclusions,
+    benchmark_independent_attribute_exclusions,
     benchmark_literal_match_fallthrough,
     benchmark_int_match_fallthrough,
     benchmark_returning_match_cases,
