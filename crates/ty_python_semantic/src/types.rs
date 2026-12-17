@@ -94,7 +94,8 @@ use crate::types::function::{
     FunctionType, KnownFunction, OverloadLiteral,
 };
 pub(crate) use crate::types::generics::GenericContext;
-use crate::types::generics::{ApplySpecialization, Specialization, bind_typevar};
+pub use crate::types::generics::Specialization;
+use crate::types::generics::{ApplySpecialization, bind_typevar};
 use crate::types::infer::{InferenceFlags, MethodCall};
 use crate::types::known_instance::{InternedConstraintSet, InternedType, SentinelInstance};
 pub use crate::types::method::{BoundMethodType, KnownBoundMethodType, WrapperDescriptorKind};
@@ -104,7 +105,9 @@ use crate::types::newtype::NewType;
 use crate::types::signatures::{CallableSignature, ConcatenateTail, walk_signature};
 pub(crate) use crate::types::signatures::{Parameter, Parameters};
 use crate::types::special_form::TypeQualifier;
-use crate::types::tuple::TupleSpec;
+pub use crate::types::tuple::{
+    FixedLengthTuple, Tuple, TupleSpec, VariableLengthTuple, VariableSegment,
+};
 pub use crate::types::type_alias::TypeAliasType;
 pub use crate::types::type_form::TypeFormType;
 pub(crate) use crate::types::typed_dict::TypedDictType;
@@ -745,7 +748,10 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
     ) -> bool {
         self.materialization_equivalence()
             .visit(db, (left, right), || {
-                left.is_equivalent_to_with_materialization_visitor(db, right, self)
+                // Equivalence is symmetric, but empirically it's faster to check the top
+                // materialization (`right`) against the original type (`left`) first, since we
+                // can short-circuit the reverse check, which may walk deeply nested type arguments.
+                right.is_equivalent_to_with_materialization_visitor(db, left, self)
             })
     }
 
@@ -3070,7 +3076,7 @@ impl<'db> Type<'db> {
     }
 
     /// If the type is a specialized instance of the given `KnownClass`, returns the specialization.
-    fn known_specialization(
+    pub fn known_specialization(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -3216,7 +3222,7 @@ impl<'db> Type<'db> {
     ///
     /// I.e., for the type `tuple[int, str]`, this will return the tuple spec `[int, str]`.
     /// For a subclass of `tuple[int, str]`, it will return the same tuple spec.
-    fn tuple_instance_spec(
+    pub fn tuple_instance_spec(
         &self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
@@ -7472,17 +7478,10 @@ impl<'db> Type<'db> {
                     return None;
                 };
 
-                let keys = keys_method
+                let key_ty = keys_method
                     .try_call(db, env, &CallArguments::none())
                     .ok()?
-                    .return_type(db, env);
-                // If `keys()` never returns, this alternative contributes neither keys nor values.
-                // TODO: Should iterating over `Never` always yield `Never` instead of `Unknown`?
-                if keys.resolve_type_alias(db).is_never() {
-                    return Some((Type::Never, Type::Never));
-                }
-
-                let key_ty = keys
+                    .return_type(db, env)
                     .try_iterate(db, env)
                     .ok()?
                     .homogeneous_element_type(db, env);
