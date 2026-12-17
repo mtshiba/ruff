@@ -47,7 +47,8 @@ use crate::place_load::{
     ResolvedPlaceLoadSource,
 };
 use crate::reachability::{
-    ReachabilityEvaluationCache, evaluate_reachability_with_cache, is_end_of_scope_reachable,
+    PatternSubjectExpansion, ReachabilityEvaluationCache, evaluate_reachability_with_cache,
+    is_end_of_scope_reachable, type_narrowed_after_pattern,
 };
 use crate::types::abstract_methods::{AbstractMethods, decorator_preserves_concreteness};
 use crate::types::add_inferred_python_version_hint_to_diagnostic;
@@ -76,10 +77,11 @@ use crate::types::diagnostic::{
     INVALID_DECLARATION, INVALID_ENUM_MEMBER_ANNOTATION, INVALID_NEWTYPE, INVALID_PARAMSPEC,
     INVALID_TYPE_ALIAS_TYPE, INVALID_TYPE_FORM, INVALID_TYPE_VARIABLE_DEFAULT,
     MISMATCHED_NEWTYPE_NAME, MISMATCHED_SENTINEL_NAME, MISMATCHED_TYPE_ALIAS_NAME,
-    MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE, NOT_CALLABLE, POSSIBLY_MISSING_IMPLICIT_CALL,
-    POSSIBLY_MISSING_SUBMODULE, UNRESOLVED_GLOBAL, UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT,
-    UNSOUND_YIELD, UNSUPPORTED_OPERATOR, YieldKind, add_mismatched_name_fix,
-    autofix_with_notimplementederror, hint_if_stdlib_attribute_exists_on_other_versions,
+    MISSING_ATTRIBUTE, MISSING_UNION_ATTRIBUTE, NON_EXHAUSTIVE_MATCH, NOT_CALLABLE,
+    POSSIBLY_MISSING_IMPLICIT_CALL, POSSIBLY_MISSING_SUBMODULE, UNRESOLVED_GLOBAL,
+    UNRESOLVED_REFERENCE, UNSOUND_ASSIGNMENT, UNSOUND_YIELD, UNSUPPORTED_OPERATOR, YieldKind,
+    add_mismatched_name_fix, autofix_with_notimplementederror,
+    hint_if_stdlib_attribute_exists_on_other_versions,
     report_attempted_instantiation_of_abstract_class, report_attempted_protocol_instantiation,
     report_bad_dunder_delattr_call, report_bad_dunder_delete_call, report_call_to_abstract_method,
     report_cannot_pop_required_field_on_typed_dict, report_dynamic_function_decorator_return,
@@ -129,9 +131,7 @@ use crate::types::signatures::{
 use crate::types::special_form::TypeQualifier;
 use crate::types::subclass_of::SubclassOfInner;
 use crate::types::tuple::promotion::TupleSizePromotionConstraints;
-use crate::types::tuple::{
-    Tuple, TupleLength, TupleSpec, TupleSpecBuilder, TupleType, VariableSegment,
-};
+use crate::types::tuple::{Tuple, TupleLength, TupleSpec, TupleType, VariableSegment};
 use crate::types::type_alias::{
     ManualPEP695TypeAliasType, PEP695TypeAliasType, type_alias_arguments,
 };
@@ -192,6 +192,7 @@ mod imports;
 mod legacy_typevar;
 mod named_tuple;
 mod new_class;
+mod non_exhaustive_match;
 mod paramspec_validation;
 mod post_inference;
 mod subscript;
@@ -2948,7 +2949,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             cases,
         } = match_statement;
 
-        self.infer_standalone_expression(subject, TypeContext::default());
+        let subject_ty = self.infer_standalone_expression(subject, TypeContext::default());
 
         for case in cases {
             let ast::MatchCase {
@@ -2970,6 +2971,25 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
             self.infer_body(body);
         }
+
+        // As a micro-optimization, skip the narrowing query when an unguarded
+        // irrefutable pattern already guarantees that the match is exhaustive.
+        if self.context.is_lint_enabled(&NON_EXHAUSTIVE_MATCH)
+            && let Some(last_case) = cases.last()
+            && (last_case.guard.is_some() || !last_case.pattern.is_irrefutable())
+            && let Some(last_pattern) = self.index.last_match_pattern(subject)
+        {
+            let remaining =
+                type_narrowed_after_pattern(db, last_pattern, PatternSubjectExpansion::Expanded);
+            if !remaining.is_equivalent_to(db, self.program_environment(), Type::Never) {
+                self.report_non_exhaustive_match(
+                    match_statement,
+                    subject_ty,
+                    last_pattern,
+                    remaining,
+                );
+            }
+        }
     }
 
     fn infer_match_pattern_definition(
@@ -2988,12 +3008,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let db = self.db();
         let env = self.program_environment();
         if let Type::SpecialForm(SpecialFormType::CollectionsAbcCallable) = cls_ty {
-            if let Some(first_excess_pattern) = pattern.arguments.patterns.first() {
+            let mut positional = pattern.arguments.iter_positionals();
+            if let Some(first_excess_pattern) = positional.next() {
                 report_too_many_positional_patterns_for_class_pattern(
                     &self.context,
                     first_excess_pattern,
                     0,
-                    pattern.arguments.patterns.len(),
+                    1 + positional.count(),
                     "collections.abc.Callable",
                 );
             }
@@ -3016,18 +3037,18 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 return;
             }
 
-            let positional_patterns = &pattern.arguments.patterns;
-            if let [first_positional_pattern, ..] = positional_patterns.as_slice()
+            let mut positional = pattern.arguments.iter_positionals().peekable();
+            if let Some(&first_positional_pattern) = positional.peek()
                 && let Some(result) = class_pattern_positional_result(db, env, class)
             {
                 match result {
                     ClassPatternPositionalResult::Limit(limit) => {
-                        if let Some(first_excess_pattern) = positional_patterns.get(limit) {
+                        if let Some(first_excess_pattern) = positional.nth(limit) {
                             report_too_many_positional_patterns_for_class_pattern(
                                 &self.context,
                                 first_excess_pattern,
                                 limit,
-                                positional_patterns.len(),
+                                limit + 1 + positional.count(),
                                 cls_ty.display(db, env),
                             );
                         }
@@ -3076,11 +3097,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     cls,
                     arguments,
                 } = match_class;
-                for pattern in &arguments.patterns {
-                    self.infer_nested_match_pattern(pattern);
-                }
-                for keyword in &arguments.keywords {
-                    self.infer_nested_match_pattern(&keyword.pattern);
+                for item in &arguments.items {
+                    self.infer_nested_match_pattern(item.pattern());
                 }
                 let cls_ty = self.infer_standalone_expression(cls, TypeContext::default());
                 self.validate_class_pattern(match_class, cls_ty);
@@ -3131,11 +3149,8 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     cls,
                     arguments,
                 } = match_class;
-                for pattern in &arguments.patterns {
-                    self.infer_nested_match_pattern(pattern);
-                }
-                for keyword in &arguments.keywords {
-                    self.infer_nested_match_pattern(&keyword.pattern);
+                for item in &arguments.items {
+                    self.infer_nested_match_pattern(item.pattern());
                 }
                 let cls_ty = self.infer_maybe_standalone_expression(cls, TypeContext::default());
                 self.validate_class_pattern(match_class, cls_ty);
@@ -7333,7 +7348,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let cache_entry = expression_cache.borrow().get(expression_key, tcx).cloned();
 
         match cache_entry {
-            Some(ExpressionCacheEntry::Small(ty)) => {
+            Some(ExpressionCacheEntry::TypeOnly(ty)) => {
                 self.store_expression_type(expression, ty);
                 ty
             }
@@ -7344,8 +7359,23 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 ty
             }
 
-            _ => self.infer_and_cache_expression(expression, tcx),
+            None => self.infer_and_cache_expression(expression, tcx, expression_key),
         }
+    }
+
+    /// Whether we know before inference that we can use an [`ExpressionCacheEntry::TypeOnly`].
+    ///
+    /// For example, when checking `f([1, 2, 3])` against overloads, we can often cache
+    /// each integer without speculating. In other contexts, we might interpret a string
+    /// as an annotation or record its expected type for completions. During cycle recovery,
+    /// we also need to replay the state that a speculative builder inherits.
+    fn can_cache_type_directly(&self, expression: &ast::Expr, tcx: TypeContext<'db>) -> bool {
+        expression.is_literal_expr()
+            && matches!(
+                tcx.expected_type(),
+                None | Some(Type::NominalInstance(_) | Type::Dynamic(_))
+            )
+            && self.cycle_recovery.is_none()
     }
 
     // Keep the speculative builder off the stack when the expression cache is disabled.
@@ -7354,8 +7384,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         &mut self,
         expression: &ast::Expr,
         tcx: TypeContext<'db>,
+        expression_key: ExpressionNodeKey,
     ) -> Type<'db> {
-        let expression_key = expression.into();
+        if self.can_cache_type_directly(expression, tcx) {
+            let ty = self.infer_expression_uncached(expression, tcx);
+            self.cache_expression(expression_key, tcx, ExpressionCacheEntry::TypeOnly(ty));
+            return ty;
+        }
 
         // Infer the expression independently so we can cache its inference results.
         let mut speculative_builder = self.speculate();
@@ -7364,19 +7399,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let cached = if inference.is_single_expression(expression_key, ty) {
             self.store_expression_type(expression, ty);
-            ExpressionCacheEntry::Small(ty)
+            ExpressionCacheEntry::TypeOnly(ty)
         } else {
             self.extend_expression_cache_entry(&inference);
             ExpressionCacheEntry::Full(Rc::new(inference))
         };
 
+        self.cache_expression(expression_key, tcx, cached);
+        ty
+    }
+
+    fn cache_expression(
+        &self,
+        expression_key: ExpressionNodeKey,
+        tcx: TypeContext<'db>,
+        entry: ExpressionCacheEntry<'db>,
+    ) {
         if let Some(expression_cache) = &self.expression_cache {
             expression_cache
                 .borrow_mut()
-                .insert(expression_key, tcx, cached);
+                .insert(expression_key, tcx, entry);
         }
-
-        ty
     }
 
     fn infer_expression_uncached(
@@ -8235,7 +8278,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             },
             &|builder, unpacked| builder.concat(db, env, unpacked),
         );
-        Type::tuple(TupleType::new(db, env, &spec))
+        Type::tuple(TupleType::new(db, env.program(db), spec))
     }
 
     fn infer_list_expression(&mut self, list: &ast::ExprList, tcx: TypeContext<'db>) -> Type<'db> {
@@ -8581,6 +8624,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         infer_elt_expression: &mut dyn FnMut(&mut Self, ArgExpr<'db, 'expr>) -> Type<'db>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
+        // For simple collection literals, we cache the solver's result by class, generic
+        // context, and sequence of bounds. We cap the number of bounds per key to limit
+        // both temporary and retained storage. For example, `[1, 2, 3]` contributes just
+        // one bound (`int`).
+        const MAX_SHARED_BOUNDS: usize = 8;
+
         let db = self.db();
         let env = self.program_environment();
 
@@ -8602,10 +8651,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
         let elt_tys = generic_context.variables(db);
         let constraints = ConstraintSetBuilder::new();
-        let inferable = generic_context.inferable_typevars(db);
+        let inferable = LazyCell::new(|| generic_context.inferable_typevars(db));
         let identity_instance =
             LazyCell::new(|| Type::instance(db, env, class.identity_specialization(db)));
-        let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
+        let mut builder =
+            LazyCell::new(|| SpecializationBuilder::new(db, env, &constraints, generic_context));
 
         // Remove any union elements of that are unrelated to the collection type.
         //
@@ -8614,7 +8664,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let tcx = tcx.map(|annotation| {
             let collection_ty = collection_class.to_instance(db, env);
             annotation
-                .discard_disjoint_union_elements(db, env, collection_ty, inferable)
+                .discard_disjoint_union_elements(db, env, collection_ty, *inferable)
                 .or_never()
         });
 
@@ -8653,7 +8703,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     let inferred_ty = inferred_ty
                         .filter_union(db, env, |ty| {
                             !ty.as_typevar()
-                                .is_some_and(|tv| tv.is_inferable(self.db(), inferable))
+                                .is_some_and(|tv| tv.is_inferable(self.db(), *inferable))
                         })
                         .filter_union(db, env, |ty| !ty.has_unspecialized_type_var(db, env));
                     if inferred_ty.has_unspecialized_type_var(db, env) {
@@ -8670,7 +8720,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 let db = self.db();
 
                 let path_bounds =
-                    identity_instance.assignable_solutions_with_inferable(db, env, tcx, inferable);
+                    identity_instance.assignable_solutions_with_inferable(db, env, tcx, *inferable);
                 let preliminary_solver = CandidateSolutions::preliminary_solver(db, env);
                 let solutions = path_bounds.solve_with(|variance, path_bound| {
                     let identity = path_bound.bound_typevar.identity(db);
@@ -8815,44 +8865,51 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         let mut tuple_size_promotion_constraints = TupleSizePromotionConstraints::default();
         let mut has_element_context = false;
 
-        for elt_ty in elt_tys.clone() {
-            let elt_ty_identity = elt_ty.identity(self.db());
-            let elt_tcx = elt_tcx_constraints
-                // The annotated type acts as a constraint for `T`.
+        if !elt_tcx_constraints.is_empty() {
+            for elt_ty in elt_tys.clone() {
+                let elt_ty_identity = elt_ty.identity(self.db());
+                let elt_tcx = elt_tcx_constraints
+                    // The annotated type acts as a constraint for `T`.
+                    //
+                    // Note that we infer the annotated type _before_ the elements, to more closely match
+                    // the order of any unions as written in the type annotation.
+                    .get(&elt_ty_identity)
+                    .copied();
+
+                if elt_tcx.is_some_and(|elt_tcx| !elt_tcx.is_dynamic()) {
+                    // Record type annotations that provide concrete shape information in order to
+                    // disqualify this typevar from tuple size promotion.
+                    tuple_size_promotion_constraints.record_declared_type(elt_ty_identity);
+                }
+
+                // Avoid unnecessarily widening the return type based on a covariant
+                // type parameter from the type context.
                 //
-                // Note that we infer the annotated type _before_ the elements, to more closely match
-                // the order of any unions as written in the type annotation.
-                .get(&elt_ty_identity)
-                .copied();
+                // Note that we also avoid unioning  the inferred type with `Unknown` in this
+                // case, which is only necessary for invariant collections.
+                if elt_tcx_variance
+                    .get(&elt_ty_identity)
+                    .is_some_and(|variance| variance.is_covariant())
+                {
+                    continue;
+                }
 
-            if elt_tcx.is_some_and(|elt_tcx| !elt_tcx.is_dynamic()) {
-                // Record type annotations that provide concrete shape information in order to
-                // disqualify this typevar from tuple size promotion.
-                tuple_size_promotion_constraints.record_declared_type(elt_ty_identity);
-            }
-
-            // Avoid unnecessarily widening the return type based on a covariant
-            // type parameter from the type context.
-            //
-            // Note that we also avoid unioning  the inferred type with `Unknown` in this
-            // case, which is only necessary for invariant collections.
-            if elt_tcx_variance
-                .get(&elt_ty_identity)
-                .is_some_and(|variance| variance.is_covariant())
-            {
-                continue;
-            }
-
-            // If there is no applicable context for this element type variable, we infer from the
-            // literal elements directly. This violates the gradual guarantee (we don't know that
-            // our inference is compatible with subsequent additions to the collection), but it
-            // matches the behavior of other type checkers and is usually the desired behavior.
-            if let Some(elt_tcx) = elt_tcx {
-                builder.add_type_mapping(elt_ty, elt_tcx, TypeVarVariance::Invariant);
-                has_element_context = true;
+                // If there is no applicable context for this element type variable, we infer from the
+                // literal elements directly. This violates the gradual guarantee (we don't know that
+                // our inference is compatible with subsequent additions to the collection), but it
+                // matches the behavior of other type checkers and is usually the desired behavior.
+                if let Some(elt_tcx) = elt_tcx {
+                    builder.add_type_mapping(elt_ty, elt_tcx, TypeVarVariance::Invariant);
+                    has_element_context = true;
+                }
             }
         }
 
+        let mut evidence = (tcx.expected_type().is_none()
+            && !has_dict_unpack
+            && !has_element_context
+            && accepts_unconstrained_evidence(db, generic_context))
+        .then(SmallVec::<[_; 4]>::new);
         if tcx.expected_type().is_none()
             && let Some(collection_expr) = collection_expr
             && let InferenceRegion::Expression(current_expr, _) = self.region
@@ -8867,6 +8924,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             for (statement, use_expression) in
                 self.index.constraining_collection_uses(collection_def)
             {
+                evidence = None;
                 let statement_use_types = infer_statement_types(self.db(), statement);
 
                 if let Some(divergent) = statement_use_types
@@ -8906,15 +8964,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             .filter(|_| has_element_context && tcx.kind() != TypeContextKind::CollectionPeer);
         let mut element_bounds = [const { Vec::new() }; N];
 
+        // Each slot uses the same type variable throughout the collection, even across
+        // dictionary unpackings. Look up its identity only when we first use the slot.
+        let mut identities = [None; N];
+
         // Consecutive elements often contribute the same lower bound after literal promotion.
         // Track keys and values separately for dictionaries.
         let mut previous_evidence = [None; N];
         let mut previous_literal = [None; N];
+        let mut previous_input = [None; N];
         for (elts_index, elts) in elts.iter().enumerate() {
             // An unpacking expression for a dictionary.
             if let &[None, Some(value_expr)] = elts.as_slice() {
                 previous_evidence = [None; N];
                 previous_literal = [None; N];
+                previous_input = [None; N];
                 let unpack_ty = infer_elt_expression(self, (1, value_expr, tcx));
 
                 let Some((unpacked_key_ty, unpacked_value_ty)) =
@@ -8940,13 +9004,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     tuple_size_promotion_constraints.record_unpromotable_type(
                         db,
                         env,
-                        key_ty.identity(self.db()),
+                        *identities[0].get_or_insert_with(|| key_ty.identity(db)),
                         unpacked_key_ty.promote(db, env),
                     );
                     tuple_size_promotion_constraints.record_unpromotable_type(
                         db,
                         env,
-                        value_ty.identity(self.db()),
+                        *identities[1].get_or_insert_with(|| value_ty.identity(db)),
                         unpacked_value_ty.promote(db, env),
                     );
 
@@ -8972,7 +9036,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 // Note that unlike when preferring the declared type, we use covariant type
                 // assignments from the type context to potentially _narrow_ the inferred type,
                 // by avoiding promotion.
-                let elt_ty_identity = elt_ty.identity(self.db());
+                let elt_ty_identity = *identities[i].get_or_insert_with(|| elt_ty.identity(db));
 
                 // If the element is a starred expression, we want to apply the type context to each element
                 // in the unpacked expression (which we will store as a tuple when inferring it). We
@@ -9012,6 +9076,24 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
                 previous_literal[i] = literal_class;
 
+                // For other elements, the same inferred type gives us the same bound
+                // if we have neither an element context nor an unpacking.
+                let input =
+                    (literal_class.is_none() && elt_tcx.is_none() && !elt.is_starred_expr())
+                        .then_some(inferred_elt_ty);
+                if input.is_some()
+                    && previous_input[i] == input
+                    && let Some(bound) = previous_evidence[i]
+                {
+                    tuple_size_promotion_constraints.record_repeated_bound(
+                        elt_ty_identity,
+                        elt,
+                        bound,
+                    );
+                    continue;
+                }
+                previous_input[i] = input;
+
                 // Simplify the inference based on a non-covariant declared type.
                 let covered_by_context = elt_tcx.is_some_and(|elt_tcx| {
                     !elt_tcx_variance[&elt_ty_identity].is_covariant()
@@ -9045,52 +9127,64 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     element_bounds[i].push(inferred_type_for_typevar);
                 }
 
-                // Only exact tuples depend on the expression for tuple-size promotion.
-                // For example, a variable can block promotion even immediately after a
-                // tuple literal with the same promoted type.
+                // Different types can still agree after promotion.
                 let repeated = previous_evidence[i] == Some(inferred_type_for_typevar);
-                if repeated
-                    && !matches!(inferred_type_for_typevar, Type::NominalInstance(ty) if ty.is_exact_tuple())
-                {
-                    continue;
+                if repeated {
+                    tuple_size_promotion_constraints.record_repeated_bound(
+                        elt_ty_identity,
+                        elt,
+                        inferred_type_for_typevar,
+                    );
+                } else {
+                    tuple_size_promotion_constraints.record_inferred_expression_type(
+                        db,
+                        env,
+                        elt_ty_identity,
+                        elt,
+                        inferred_type_for_typevar,
+                    );
                 }
 
-                tuple_size_promotion_constraints.record_inferred_expression_type(
-                    db,
-                    env,
-                    elt_ty_identity,
-                    elt,
-                    inferred_type_for_typevar,
-                );
-
                 if !covered_by_context && !repeated {
-                    builder
-                        .infer(Type::TypeVar(elt_ty), inferred_type_for_typevar)
-                        .ok()?;
+                    if let Some(bounds) = &mut evidence {
+                        bounds.push((elt_ty, inferred_type_for_typevar));
+                        if bounds.len() > MAX_SHARED_BOUNDS {
+                            for (var, bound) in bounds.drain(..) {
+                                builder.infer(Type::TypeVar(var), bound).ok()?;
+                            }
+                            evidence = None;
+                        }
+                    } else {
+                        builder
+                            .infer(Type::TypeVar(elt_ty), inferred_type_for_typevar)
+                            .ok()?;
+                    }
                     previous_evidence[i] = Some(inferred_type_for_typevar);
                 }
             }
         }
 
         let solve = |builder: &mut SpecializationBuilder<'db, '_>| {
-            let class_type = class.apply_specialization(db, |_| {
-                builder.build_merged_with(|current_typevar, bounds| {
-                    let lower = bounds?.inference_lower()?;
-
-                    let lower = lower.promote_collection_element_type(
-                        db,
-                        env,
-                        tuple_size_promotion_constraints.allow(current_typevar.identity(self.db())),
-                        tcx.expected_type().is_none(),
-                    );
-
-                    Some(lower)
-                })
-            });
-
-            Type::from(class_type).to_instance_approximation(db, env)
+            solve_collection(
+                db,
+                env,
+                class,
+                builder,
+                &tuple_size_promotion_constraints,
+                tcx.expected_type().is_none(),
+            )
         };
-
+        if let Some(evidence) = evidence {
+            if tuple_size_promotion_constraints.all_allowed() {
+                let key = CollectionEvidence::new(db, class, generic_context, evidence.as_slice());
+                if let Some(result) = solve_collection_evidence(db, key) {
+                    return Some(result);
+                }
+            }
+            for (var, bound) in evidence {
+                builder.infer(Type::TypeVar(var), bound).ok()?;
+            }
+        }
         let collection_ty = solve(&mut builder)?;
 
         // If the result collection type is incompatible with the type context, re-solve without
@@ -10979,17 +11073,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             _ => None,
         };
         if let Some(typevartuple) = typevartuple {
-            return Type::tuple(TupleType::new(
-                db,
-                env,
-                &TupleSpecBuilder::with_capacity(0)
-                    .concat_variadic_typevar(db, env, typevartuple)
-                    .build(),
-            ));
+            return Type::tuple(TupleType::unpacked_typevartuple(db, env, typevartuple));
         }
         iterable_type
             .try_iterate(db, env)
-            .map(|spec| Type::tuple(TupleType::new(db, env, &spec)))
+            .map(|spec| Type::tuple(TupleType::new(db, env.program(db), spec)))
             .unwrap_or_else(|err| {
                 err.report_diagnostic(&self.context, iterable_type, value.as_ref().into());
                 Type::homogeneous_tuple(db, env, err.fallback_element_type(db, env))
@@ -13208,11 +13296,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return None;
         }
 
-        // TODO: Support return type inference for generators
-        if self
-            .scope()
-            .file_scope_id(db)
-            .is_generator_function(self.index)
+        // Async generators cannot return a value.
+        if function.is_async
+            && self
+                .scope()
+                .file_scope_id(db)
+                .is_generator_function(self.index)
         {
             return None;
         }
@@ -13565,7 +13654,7 @@ impl<'db> ExpressionCacheEntries<'db> {
 /// The inferred types for an expression region under a given type context.
 #[derive(Clone)]
 enum ExpressionCacheEntry<'db> {
-    Small(Type<'db>),
+    TypeOnly(Type<'db>),
     Full(Rc<FullExpressionCacheEntry<'db>>),
 }
 
@@ -14362,4 +14451,78 @@ impl<'db, 'ast> AddBinding<'db, 'ast> {
                         .is_some_and(|(l, r)| l == r)
             })
     }
+}
+
+/// Can every element be inferred before checking its type variable? For an ordinary
+/// unconstrained variable, collecting a lower bound cannot reject an element.
+/// In particular, custom stubs may put a bound on a collection parameter.
+#[salsa::tracked(returns(copy), cycle_result=|_,_,_| false, heap_size=ruff_memory_usage::heap_size)]
+fn accepts_unconstrained_evidence<'db>(db: &'db dyn Db, context: GenericContext<'db>) -> bool {
+    let env = &ProgramEnvironment::from_program(context.program(db));
+    context.variables(db).all(|var| {
+        !var.is_paramspec(db)
+            && !var.is_typevartuple(db)
+            && var.typevar(db).bound_or_constraints(db, env).is_none()
+    })
+}
+
+/// A location-independent request to specialize a collection. Without an expected
+/// type, mutation constraints or blocked tuple promotion, only the ordered element
+/// bounds remain. Inferring every expression in the caller keeps diagnostics local.
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+struct CollectionEvidence<'db> {
+    #[returns(copy)]
+    class: crate::types::class::StaticClassLiteral<'db>,
+    #[returns(copy)]
+    context: GenericContext<'db>,
+    #[returns(deref)]
+    bounds: Box<[(BoundTypeVarInstance<'db>, Type<'db>)]>,
+}
+
+#[salsa::tracked(returns(copy), cycle_result=|_,_,_| None, heap_size=ruff_memory_usage::heap_size)]
+fn solve_collection_evidence<'db>(
+    db: &'db dyn Db,
+    key: CollectionEvidence<'db>,
+) -> Option<Type<'db>> {
+    let context = key.context(db);
+    let env = &ProgramEnvironment::from_program(context.program(db));
+    let constraints = ConstraintSetBuilder::new();
+    let mut builder = SpecializationBuilder::new(db, env, &constraints, context);
+    for &(var, bound) in key.bounds(db) {
+        builder.infer(Type::TypeVar(var), bound).ok()?;
+    }
+    solve_collection(
+        db,
+        env,
+        key.class(db),
+        &mut builder,
+        &TupleSizePromotionConstraints::default(),
+        true,
+    )
+}
+
+fn solve_collection<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    class: crate::types::class::StaticClassLiteral<'db>,
+    builder: &mut SpecializationBuilder<'db, '_>,
+    tuple_size_promotion_constraints: &TupleSizePromotionConstraints<'db>,
+    uncontextualized: bool,
+) -> Option<Type<'db>> {
+    let class_type = class.apply_specialization(db, |_| {
+        builder.build_merged_with(|current_typevar, bounds| {
+            let lower = bounds?.inference_lower()?;
+
+            let lower = lower.promote_collection_element_type(
+                db,
+                env,
+                tuple_size_promotion_constraints.allow(current_typevar.identity(db)),
+                uncontextualized,
+            );
+
+            Some(lower)
+        })
+    });
+
+    Type::from(class_type).to_instance_approximation(db, env)
 }
