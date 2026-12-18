@@ -120,6 +120,9 @@ pub enum KnownClass {
     /// `django.forms.models.ModelForm`
     DjangoModelForm,
 
+    /// `rest_framework.serializers.ModelSerializer`
+    DjangoModelSerializer,
+
     /// `enum.auto`
     Auto,
     /// `enum.Enum`
@@ -166,6 +169,9 @@ pub enum KnownClass {
     PydanticBaseSettings,
     /// `pydantic_settings.main.SettingsConfigDict`
     PydanticSettingsConfigDict,
+
+    /// `_pytest._py.path.LocalPath`
+    PytestLocalPath,
 
     /// `_pytest.mark.structures._ParametrizeMarkDecorator`
     PytestParametrizeMarkDecorator,
@@ -450,6 +456,7 @@ impl KnownClass {
             | Self::DjangoDateField
             | Self::DjangoForeignKey
             | Self::DjangoModelForm
+            | Self::DjangoModelSerializer
             | Self::FactoryMetaClass
             | Self::PydanticBaseModel
             | Self::PydanticBaseSettings
@@ -457,6 +464,7 @@ impl KnownClass {
             | Self::PydanticSettingsConfigDict
             | Self::PydanticRootModel
             | Self::PydanticStrict
+            | Self::PytestLocalPath
             | Self::PytestParametrizeMarkDecorator
             | Self::SqlModelSqlModel => false,
         }
@@ -599,6 +607,7 @@ impl KnownClass {
             | Self::DjangoDateField
             | Self::DjangoForeignKey
             | Self::DjangoModelForm
+            | Self::DjangoModelSerializer
             | Self::FactoryMetaClass
             | Self::PydanticBaseModel
             | Self::PydanticBaseSettings
@@ -606,6 +615,7 @@ impl KnownClass {
             | Self::PydanticSettingsConfigDict
             | Self::PydanticRootModel
             | Self::PydanticStrict
+            | Self::PytestLocalPath
             | Self::PytestParametrizeMarkDecorator
             | Self::SqlModelSqlModel => Some(Truthiness::Ambiguous),
 
@@ -690,6 +700,7 @@ impl KnownClass {
             Self::DjangoForeignKey => Properties::empty(),
             Self::DjangoModel => Properties::empty(),
             Self::DjangoModelForm => Properties::empty(),
+            Self::DjangoModelSerializer => Properties::empty(),
             Self::Enum => Properties::empty(),
             Self::EnumProperty => Properties::empty(),
             Self::EnumType => Properties::empty(),
@@ -740,6 +751,7 @@ impl KnownClass {
             Self::PydanticBaseSettings => Properties::empty(),
             Self::PydanticRootModel => Properties::empty(),
             Self::PydanticStrict => Properties::empty(),
+            Self::PytestLocalPath => Properties::empty(),
             Self::PytestParametrizeMarkDecorator => Properties::empty(),
             Self::Range => Properties::empty(),
             Self::Sentinel => Properties::empty(),
@@ -937,6 +949,7 @@ impl KnownClass {
             Self::DjangoDateField => "DateField",
             Self::DjangoForeignKey => "ForeignKey",
             Self::DjangoModelForm => "ModelForm",
+            Self::DjangoModelSerializer => "ModelSerializer",
             Self::FactoryMetaClass => "FactoryMetaClass",
             Self::PydanticBaseModel => "BaseModel",
             Self::PydanticBaseSettings => "BaseSettings",
@@ -944,6 +957,7 @@ impl KnownClass {
             Self::PydanticSettingsConfigDict => "SettingsConfigDict",
             Self::PydanticRootModel => "RootModel",
             Self::PydanticStrict => "Strict",
+            Self::PytestLocalPath => "LocalPath",
             Self::PytestParametrizeMarkDecorator => "_ParametrizeMarkDecorator",
             Self::SqlModelSqlModel => "SQLModel",
         }
@@ -1393,6 +1407,7 @@ impl KnownClass {
             Self::DjangoField | Self::DjangoDateField => KnownModule::DjangoDbModelsFields,
             Self::DjangoForeignKey => KnownModule::DjangoDbModelsFieldsRelated,
             Self::DjangoModelForm => KnownModule::DjangoFormsModels,
+            Self::DjangoModelSerializer => KnownModule::RestFrameworkSerializers,
             Self::FactoryMetaClass => KnownModule::FactoryBase,
             Self::PydanticBaseModel => KnownModule::PydanticMain,
             Self::PydanticBaseSettings | Self::PydanticSettingsConfigDict => {
@@ -1401,6 +1416,7 @@ impl KnownClass {
             Self::PydanticConfigDict => KnownModule::PydanticConfig,
             Self::PydanticRootModel => KnownModule::PydanticRootModel,
             Self::PydanticStrict => KnownModule::PydanticTypes,
+            Self::PytestLocalPath => KnownModule::PytestPyPath,
             Self::PytestParametrizeMarkDecorator => KnownModule::PytestMarkStructures,
             Self::SqlModelSqlModel => KnownModule::SqlModelMain,
         }
@@ -1532,12 +1548,14 @@ impl KnownClass {
             "TestCase" => &[Self::UnittestTestCase],
             "Model" => &[Self::DjangoModel],
             "ModelForm" => &[Self::DjangoModelForm],
+            "ModelSerializer" => &[Self::DjangoModelSerializer],
             "BaseModel" => &[Self::PydanticBaseModel],
             "BaseSettings" => &[Self::PydanticBaseSettings],
             "ConfigDict" => &[Self::PydanticConfigDict],
             "SettingsConfigDict" => &[Self::PydanticSettingsConfigDict],
             "RootModel" => &[Self::PydanticRootModel],
             "Strict" => &[Self::PydanticStrict],
+            "LocalPath" => &[Self::PytestLocalPath],
             "_ParametrizeMarkDecorator" => &[Self::PytestParametrizeMarkDecorator],
             "SQLModel" => &[Self::SqlModelSqlModel],
             _ => return None,
@@ -1650,6 +1668,7 @@ impl KnownClass {
             | Self::DjangoDateField
             | Self::DjangoForeignKey
             | Self::DjangoModelForm
+            | Self::DjangoModelSerializer
             | Self::FactoryMetaClass
             | Self::PydanticBaseModel
             | Self::PydanticBaseSettings
@@ -1657,6 +1676,7 @@ impl KnownClass {
             | Self::PydanticSettingsConfigDict
             | Self::PydanticRootModel
             | Self::PydanticStrict
+            | Self::PytestLocalPath
             | Self::PytestParametrizeMarkDecorator
             | Self::SqlModelSqlModel => module == self.canonical_module(python_version),
 
