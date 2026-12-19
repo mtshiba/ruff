@@ -587,7 +587,7 @@ Added in <a href="https://github.com/astral-sh/ty/releases/tag/0.0.1-alpha.16">0
 **What it does**
 
 
-Checks for uses of deprecated items
+Checks for uses of deprecated items.
 
 **Why is this bad?**
 
@@ -611,6 +611,31 @@ def old_func(): ...
 
 
 old_func()  # error: [deprecated]
+```
+
+An argument with a gradual type such as `Any` or `list[Any]` can leave several overloads possible. A
+more precise type for that argument might select a non-deprecated overload, so ty warns only if all
+the remaining overloads are deprecated.
+
+When ty checks the members of a union separately, it warns if any member requires a deprecated
+overload.
+
+```python
+from typing import Any, overload
+
+
+@overload
+@warnings.deprecated("Pass an integer instead")
+def convert(value: str) -> int: ...
+@overload
+def convert(value: int) -> int: ...
+def convert(value: str | int) -> int:
+    return int(value)
+
+
+def example(dynamic: Any, union: int | str):
+    convert(dynamic)  # ok
+    convert(union)  # error: [deprecated]
 ```
 
 ## `disjoint-cast`
@@ -6022,10 +6047,12 @@ def describe_north(direction: Direction) -> None:
 **Known issues**
 
 
-A guard can prevent a `case` from running even when its pattern matches. ty currently counts a
-guarded `case` toward exhaustiveness only if it can prove that the guard always succeeds when the
-pattern matches. Here, every integer satisfies one of the two guards, but ty does not currently
-attempt to combine the comparisons to prove that the `match` is exhaustive.
+A guard can prevent a `case` from running even when its pattern matches. ty can use some guards to
+determine which values a `case` handles. For example, in a `match` on `value`, ty knows that
+`case _ if value is None` handles `None`.
+
+ty cannot always prove that guards cover every possibility. Here, every integer satisfies one of the
+two guards, but ty cannot combine the comparisons to prove that the `match` is exhaustive.
 
 ```py
 def describe_sign(value: int) -> None:
