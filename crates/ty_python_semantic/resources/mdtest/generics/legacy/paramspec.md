@@ -9,7 +9,8 @@ from typing import ParamSpec
 
 P = ParamSpec("P")
 reveal_type(type(P))  # revealed: <class 'ParamSpec'>
-reveal_type(P)  # revealed: ParamSpec
+reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+reveal_type([P])  # revealed: list[ParamSpec]
 reveal_type(P.__name__)  # revealed: Literal["P"]
 ```
 
@@ -116,6 +117,15 @@ error[invalid-explicit-return]: Return type does not match returned value
 11 |     return callback
    |            ^^^^^^^^ expected `(int, /) -> int`, found `(**P@as_unary) -> int`
 info: the first parameter has an incompatible type: `int` is not assignable to `P@as_unary.args`
+```
+
+ty can use the variable name `P` in the diagnostic above. To infer the exact text of `repr(P)` and
+`repr(P.args)`, ty would need to know the name passed to `ParamSpec`. Although `runtime_name()`
+returns `"P"` here, its return annotation tells ty only that the result is a `str`.
+
+```py
+reveal_type(repr(P))  # revealed: str
+reveal_type(repr(P.args))  # revealed: str
 ```
 
 ### Bounds and constraints
@@ -935,6 +945,24 @@ class Foo2:
 
     # error: [invalid-paramspec] "`P.kwargs` is only valid for annotating `**kwargs` function parameters"
     kwargs: P.kwargs
+```
+
+Neither `P.args` nor `P.kwargs` can replace `P` in `Callable[P, None]` or `Concatenate[int, P]`,
+even if we give the component another name.
+
+```py
+from typing import Concatenate
+
+Args = P.args
+Keywords = P.kwargs
+
+def invalid(
+    f: Callable[Args, None],  # error: [invalid-type-form]
+    g: Callable[Concatenate[int, Keywords], None],  # error: [invalid-type-arguments]
+) -> None: ...
+def outer(f: Callable[P, None]) -> None:
+    x: Callable[P.args, None]  # error: [invalid-type-form]
+    y: Callable[Concatenate[int, P.kwargs], None]  # error: [invalid-type-arguments]
 ```
 
 The name of these parameters does not need to be `args` or `kwargs`, it's the annotated type to the
@@ -2186,7 +2214,7 @@ reveal_type(with_empty())  # revealed: bytes
 reveal_type(with_empty(1))  # revealed: bytes
 ```
 
-A `ParamSpec` wrapper should preserve the combined callable's supported signatures.
+A `ParamSpec` wrapper preserves the combined callable's supported signatures.
 
 ```py
 def preserve(callback: Callable[P, bytes]) -> Callable[P, bytes]:
@@ -2194,11 +2222,24 @@ def preserve(callback: Callable[P, bytes]) -> Callable[P, bytes]:
 
 reveal_type(callback)  # revealed: ((int, /) -> bytes) & ((str, /) -> bytes)
 preserved = preserve(callback)
-# TODO: ((int, /) -> bytes) & ((str, /) -> bytes)
-reveal_type(preserved)  # revealed: (int, /) -> bytes
+reveal_type(preserved)  # revealed: ((int, /) -> bytes) & ((str, /) -> bytes)
 preserved(1)
-# TODO: no error
-preserved("text")  # error: [invalid-argument-type]
+preserved("text")
+```
+
+`twice` returns a function that ignores its arguments and returns the original callback.
+
+```py
+def twice(f: Callable[P, bytes]) -> Callable[P, Callable[P, bytes]]:
+    return lambda *args, **kwargs: f
+
+g = twice(callback)
+reveal_type(g(1)(2))  # revealed: bytes
+reveal_type(g("a")("b"))  # revealed: bytes
+
+# TODO: The returned callback should accept either argument type regardless of the first call.
+g(1)("b")  # error: [invalid-argument-type]
+g("a")(2)  # error: [invalid-argument-type]
 ```
 
 A `Concatenate` prefix is required for every signature in the result.
@@ -2237,7 +2278,7 @@ run(accepts_object, 1)  # ok
 run(accepts_str, "text")
 ```
 
-A returned callback accepts either argument regardless of which one the outer call used.
+When we infer `P` from both consumers, the inner and outer calls can use different signatures.
 
 ```py
 def nested(
@@ -2514,6 +2555,79 @@ forward(left, right, value=1)  # error: [invalid-argument-type]
 forward(left, right, value="bad")  # error: [invalid-argument-type]
 # error: [invalid-argument-type]
 forward(left, right, value=b"bad")  # error: [invalid-argument-type]
+```
+
+### Deferring a call to an overloaded callback
+
+Without a default, only the overload that can return `None` applies to the deferred lookup.
+
+```py
+from typing import Callable, Concatenate, ParamSpec, TypeVar, overload
+
+P = ParamSpec("P")
+R = TypeVar("R")
+
+@overload
+def lookup(key: str, /) -> str | None: ...
+@overload
+def lookup(key: str, default: str, /) -> str: ...
+def lookup(key: str, default: str | None = None, /) -> str | None:
+    return default
+
+def defer(fn: Callable[Concatenate[str, P], R], /, *args: P.args, **kwargs: P.kwargs) -> Callable[[], R]:
+    return lambda: fn("missing", *args, **kwargs)
+
+reveal_type(defer(lookup)())  # revealed: str | None
+```
+
+The same applies to a bound method such as `dict.get`.
+
+```py
+values: dict[str, str] = {}
+reveal_type(defer(values.get)())  # revealed: str | None
+```
+
+### Binding a prefix of an overloaded callback
+
+After binding `n`, the callback still accepts `x` when its type is `Any` or omitted.
+
+```py
+from typing import Any, Callable, Concatenate, ParamSpec, overload
+
+P = ParamSpec("P")
+
+def bind(f: Callable[Concatenate[int, P], None]) -> Callable[P, None]:
+    return lambda *args, **kwargs: f(0, *args, **kwargs)
+
+@overload
+def explicit(n: int, x: Any, /) -> None: ...
+@overload
+def explicit(n: int, /) -> None: ...
+def explicit(n: int, x: object = None, /) -> None: ...
+
+bind(explicit)(1)  # ok
+
+@overload
+def unannotated(n: int, x, /) -> None: ...
+@overload
+def unannotated(n: int, /) -> None: ...
+def unannotated(n: int, x: object = None, /) -> None: ...
+
+bind(unannotated)(1)  # ok
+```
+
+With `object`, both signatures are preserved.
+
+```py
+@overload
+def concrete(n: int, x: object, /) -> None: ...
+@overload
+def concrete(n: int, /) -> None: ...
+def concrete(n: int, x: object = None, /) -> None: ...
+
+bound = bind(concrete)
+bound()  # ok
+bound(1)  # ok
 ```
 
 ### Combined parameter lists with gradual forwarding

@@ -12,28 +12,22 @@ python-version = "3.13"
 
 ```py
 def foo1[**P]() -> None:
-    reveal_type(P)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+    reveal_type([P])  # revealed: list[ParamSpec]
 ```
 
 ## Bounds and constraints
 
-`ParamSpec`, when defined using the new syntax, does not allow defining bounds or constraints.
-
-TODO: This results in a lot of syntax errors mainly because the AST doesn't accept them in this
-position. The parser could do a better job in recovering from these errors.
+PEP 695 syntax forbids bounds and constraints on a `ParamSpec`. After an invalid bound on `P`, both
+`P` and the following type parameter `T` remain in scope.
 
 <!-- fmt:off -->
 
 ```py
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-# error: [invalid-syntax]
-def foo[**P: int]() -> None:
-    # error: [invalid-syntax]
-    pass
+# error: [invalid-syntax] "A variadic type parameter cannot have a bound"
+def foo[**P: int, T](value: T) -> None:
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+    reveal_type(value)  # revealed: T@foo
 ```
 
 <!-- fmt:on -->
@@ -44,14 +38,14 @@ The default value for a `ParamSpec` can be either a list of types, `...`, or ano
 
 ```py
 def foo2[**P = ...]() -> None:
-    reveal_type(P)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
 
 def foo3[**P = [int, str]]() -> None:
-    reveal_type(P)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
 
 def foo4[**P, **Q = P]():
-    reveal_type(P)  # revealed: ParamSpec
-    reveal_type(Q)  # revealed: ParamSpec
+    reveal_type(P)  # revealed: <ParamSpec instance 'P'>
+    reveal_type(Q)  # revealed: <ParamSpec instance 'Q'>
 
 # error: [invalid-type-form] "Bare ParamSpec `Q` is not valid in this context"
 def foo5[**Q, **P = [Q]]() -> None:
@@ -407,6 +401,25 @@ class Foo[**P]:
 
     # error: [invalid-paramspec] "`P.kwargs` is only valid for annotating `**kwargs` function parameters"
     kwargs: P.kwargs
+```
+
+Neither `P.args` nor `P.kwargs` can replace `P` in `Callable[P, None]` or `Concatenate[int, P]`,
+even if we give the component another name.
+
+```py
+from typing import Concatenate
+
+def invalid[**P](
+    f: Callable[P.args, None],  # error: [invalid-type-form]
+    g: Callable[Concatenate[int, P.kwargs], None],  # error: [invalid-type-arguments]
+) -> None:
+    Args = P.args
+    Keywords = P.kwargs
+
+    def nested(
+        f: Callable[Args, None],  # error: [invalid-type-form]
+        g: Callable[Concatenate[int, Keywords], None],  # error: [invalid-type-arguments]
+    ) -> None: ...
 ```
 
 The name of these parameters does not need to be `args` or `kwargs`, it's the annotated type to the
@@ -981,7 +994,7 @@ reveal_type(with_empty())  # revealed: bytes
 reveal_type(with_empty(1))  # revealed: bytes
 ```
 
-A `ParamSpec` wrapper should preserve the combined callable's supported signatures.
+A `ParamSpec` wrapper preserves the combined callable's supported signatures.
 
 ```py
 def preserve[**P](callback: Callable[P, bytes]) -> Callable[P, bytes]:
@@ -989,11 +1002,24 @@ def preserve[**P](callback: Callable[P, bytes]) -> Callable[P, bytes]:
 
 reveal_type(callback)  # revealed: ((int, /) -> bytes) & ((str, /) -> bytes)
 preserved = preserve(callback)
-# TODO: ((int, /) -> bytes) & ((str, /) -> bytes)
-reveal_type(preserved)  # revealed: (int, /) -> bytes
+reveal_type(preserved)  # revealed: ((int, /) -> bytes) & ((str, /) -> bytes)
 preserved(1)
-# TODO: no error
-preserved("text")  # error: [invalid-argument-type]
+preserved("text")
+```
+
+`twice` returns a function that ignores its arguments and returns the original callback.
+
+```py
+def twice[**P](f: Callable[P, bytes]) -> Callable[P, Callable[P, bytes]]:
+    return lambda *args, **kwargs: f
+
+g = twice(callback)
+reveal_type(g(1)(2))  # revealed: bytes
+reveal_type(g("a")("b"))  # revealed: bytes
+
+# TODO: The returned callback should accept either argument type regardless of the first call.
+g(1)("b")  # error: [invalid-argument-type]
+g("a")(2)  # error: [invalid-argument-type]
 ```
 
 A `Concatenate` prefix is required for every signature in the result.
@@ -1032,7 +1058,7 @@ run(accepts_object, 1)  # ok
 run(accepts_str, "text")
 ```
 
-A returned callback accepts either argument regardless of which one the outer call used.
+When we infer `P` from both consumers, the inner and outer calls can use different signatures.
 
 ```py
 def nested[**P](
@@ -1247,6 +1273,74 @@ forward(left, right, value=1)  # error: [invalid-argument-type]
 forward(left, right, value="bad")  # error: [invalid-argument-type]
 # error: [invalid-argument-type]
 forward(left, right, value=b"bad")  # error: [invalid-argument-type]
+```
+
+### Deferring a call to an overloaded callback
+
+Without a default, only the overload that can return `None` applies to the deferred lookup.
+
+```py
+from typing import Callable, Concatenate, overload
+
+@overload
+def lookup(key: str, /) -> str | None: ...
+@overload
+def lookup(key: str, default: str, /) -> str: ...
+def lookup(key: str, default: str | None = None, /) -> str | None:
+    return default
+
+def defer[**P, R](fn: Callable[Concatenate[str, P], R], /, *args: P.args, **kwargs: P.kwargs) -> Callable[[], R]:
+    return lambda: fn("missing", *args, **kwargs)
+
+reveal_type(defer(lookup)())  # revealed: str | None
+```
+
+The same applies to a bound method such as `dict.get`.
+
+```py
+values: dict[str, str] = {}
+reveal_type(defer(values.get)())  # revealed: str | None
+```
+
+### Binding a prefix of an overloaded callback
+
+After binding `n`, the callback still accepts `x` when its type is `Any` or omitted.
+
+```py
+from typing import Any, Callable, Concatenate, overload
+
+def bind[**P](f: Callable[Concatenate[int, P], None]) -> Callable[P, None]:
+    return lambda *args, **kwargs: f(0, *args, **kwargs)
+
+@overload
+def explicit(n: int, x: Any, /) -> None: ...
+@overload
+def explicit(n: int, /) -> None: ...
+def explicit(n: int, x: object = None, /) -> None: ...
+
+bind(explicit)(1)  # ok
+
+@overload
+def unannotated(n: int, x, /) -> None: ...
+@overload
+def unannotated(n: int, /) -> None: ...
+def unannotated(n: int, x: object = None, /) -> None: ...
+
+bind(unannotated)(1)  # ok
+```
+
+With `object`, both signatures are preserved.
+
+```py
+@overload
+def concrete(n: int, x: object, /) -> None: ...
+@overload
+def concrete(n: int, /) -> None: ...
+def concrete(n: int, x: object = None, /) -> None: ...
+
+bound = bind(concrete)
+bound()  # ok
+bound(1)  # ok
 ```
 
 ### Combined parameter lists with gradual forwarding
